@@ -1,0 +1,151 @@
+name: clean-branches
+
+# Deletes the branches of finished pull requests, once a week. The repository setting
+# "Automatically delete head branches" only covers a merge, so a pull request that is
+# closed without merging leaves its branch behind.
+# A branch is deleted only when all of this holds:
+# - a pull request from this repository used it, and none that uses it is still open,
+#   either as its source or as its target;
+# - its newest commit is the last commit of a closed pull request. GitHub keeps that
+#   commit with the pull request, whose page has a "Restore branch" button;
+# - its last pull request closed at least 14 days ago;
+# - none of its pull requests has the label `keep-branch`.
+# A branch that never had a pull request is never touched, because its commits may exist
+# nowhere else. The default branch and protected branches are never touched either.
+# No checkout and no outside action run here, because the token can write.
+# By hand (Actions, clean-branches, Run workflow) it only lists, unless `delete` is ticked.
+
+on:
+  schedule:
+    - cron: "23 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      delete:
+        description: Delete the branches instead of only listing them
+        type: boolean
+        default: false
+      days:
+        description: Days since the last pull request closed
+        type: number
+        default: 14
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: clean-branches
+
+jobs:
+  clean-branches:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Delete the branches of finished pull requests
+        shell: python3 {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          DELETE: ${{ github.event_name == 'schedule' || inputs.delete }}
+          DAYS: ${{ github.event_name == 'schedule' && 14 || inputs.days }}
+        run: |
+          import datetime
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          KEEP_LABEL = "keep-branch"
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          OWNER = REPO.split("/")[0]
+
+
+          def call(path, method="GET"):
+              api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+              request = urllib.request.Request(api + "/repos/" + REPO + path, method=method, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "clean-branches",
+              })
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  body = response.read()
+              return json.loads(body) if body else None
+
+
+          def pages(path):
+              found, page = [], 1
+              while True:
+                  batch = call("%s&per_page=100&page=%d" % (path, page))
+                  found += batch
+                  if len(batch) < 100:
+                      return found
+                  page += 1
+
+
+          def quoted(name):
+              return urllib.parse.quote(name, safe="")
+
+
+          def in_use(name):
+              """True when an open pull request has this branch as its source or its target."""
+              return bool(call("/pulls?state=open&head=%s" % quoted(OWNER + ":" + name))
+                          or call("/pulls?state=open&base=%s" % quoted(name)))
+
+
+          def finished(branch, pulls, newest_close):
+              """The closed pull request that holds this branch's newest commit, or None."""
+              if not pulls or any(pull["state"] != "closed" for pull in pulls):
+                  return None
+              if any(label["name"] == KEEP_LABEL for pull in pulls for label in pull["labels"]):
+                  return None
+              closed = [datetime.datetime.fromisoformat(pull["closed_at"].replace("Z", "+00:00")) for pull in pulls]
+              if max(closed) > newest_close:
+                  return None
+              tip = branch["commit"]["sha"]
+              return next((pull for pull in pulls if pull["head"]["sha"] == tip), None)
+
+
+          def main():
+              delete = os.environ["DELETE"] == "true"
+              days = float(os.environ["DAYS"])
+              if not days >= 0:
+                  raise ValueError("days must be 0 or more")
+              newest_close = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+              by_branch = {}
+              for pull in pages("/pulls?state=all&sort=created&direction=asc"):
+                  source = pull["head"]["repo"]
+                  if source and source["full_name"].lower() == REPO.lower():
+                      by_branch.setdefault(pull["head"]["ref"], []).append(pull)
+              lines, failed = [], 0
+              for branch in pages("/branches?protected=false"):
+                  name = branch["name"]
+                  if name == os.environ["DEFAULT_BRANCH"] or branch["protected"]:
+                      continue
+                  pull = finished(branch, by_branch.get(name, []), newest_close)
+                  if not pull:
+                      continue
+                  try:
+                      # Look again right before the delete: someone may have pushed or opened a PR.
+                      now = call("/git/ref/heads/" + urllib.parse.quote(name))
+                      if now["object"]["sha"] != branch["commit"]["sha"] or in_use(name):
+                          continue
+                      if delete:
+                          call("/git/refs/heads/" + urllib.parse.quote(name), "DELETE")
+                      lines.append("- `%s` at %s (#%d)" % (name, branch["commit"]["sha"], pull["number"]))
+                  except (OSError, urllib.error.HTTPError) as error:
+                      failed += 1
+                      lines.append("- `%s` failed: %s" % (name, error))
+              count = len(lines) - failed
+              title = "%s %d branch(es) of finished pull requests" % ("Deleted" if delete else "Would delete", count)
+              report = "\n".join(["## " + title, ""] + lines) + "\n"
+              print(report)
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as out:
+                      out.write(report)
+              return 1 if failed else 0
+
+
+          sys.exit(main())
